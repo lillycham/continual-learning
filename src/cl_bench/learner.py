@@ -1,9 +1,16 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 14 (Track C6 - Full Epistemic Wake-Scan Coverage with SparseETFLM + ALiBi + Outlier Exposure):
-Isolates the exact effect of full epistemic wake-scan coverage (max_scan_probes=3360,
-7.3% of episode compute budget) vs Exp 10's partial 2000-probe (59.5%) scan, keeping
-zero raw-data replay, zero weight tether, and identical 472k auxiliary float state.
+Exp 15 (Track C7 - Unbiased Stratified Wake-Scan Consolidation):
+Targets the U-shaped middle-episode retention dip diagnosed in Exp 14
+(Ep 4-5 dipped to 0.54 on Transformer / 0.63 on SSM while Ep 0 stayed 0.95+):
+  1. Remove confidence-weighted rich-get-richer loss bias: weight all kept
+     pseudo-memories equally (w=1.0) once above conf_hi=0.30 (unknowns sit at
+     0.01-0.04 under Outlier Exposure), stopping lower-confidence middle-episode
+     facts from being starved of gradient.
+  2. Deterministic shuffled epoch cycling (sampling without replacement) over
+     both train_batch and pseudo_bank so every fact receives exact coverage.
+  3. Smaller total batch (t_bs + p_bs = 44, o_bs = 4 -> 144 units/step vs 216)
+     yielding +50% more optimizer updates within the exact 46,080 compute budget.
 """
 
 from __future__ import annotations
@@ -142,26 +149,50 @@ class SparseETFLM(nn.Module):
         return self.logit_scale * F.linear(x_norm, self.out_prototypes)
 
 
+class _EpochCycler:
+    """Deterministic shuffled without-replacement batch sampler."""
+
+    def __init__(self, n: int, rng: np.random.Generator):
+        self.n = n
+        self.rng = rng
+        self.perm = rng.permutation(n)
+        self.pos = 0
+
+    def next_indices(self, batch_size: int) -> np.ndarray:
+        if batch_size >= self.n:
+            return self.rng.permutation(self.n)[:batch_size]
+        if self.pos + batch_size <= self.n:
+            idx = self.perm[self.pos : self.pos + batch_size]
+            self.pos += batch_size
+            return idx
+        first = self.perm[self.pos :]
+        self.perm = self.rng.permutation(self.n)
+        need = batch_size - len(first)
+        second = self.perm[:need]
+        self.pos = need
+        return np.concatenate([first, second])
+
+
 class HybridSparseSelfCalLearner(BaseLearner):
-    """Track C1: SparseETFLM + gentle Backbone MAS + Self-Calibrated Wake-Scan."""
+    """Track C7: SparseETFLM + ALiBi + Unbiased Stratified Self-Calibrated Wake-Scan."""
 
     def __init__(
         self,
         arch: str,
         device: torch.device,
         seed: int = 0,
-        lr: float = 4e-3,
-        emb_lr: float = 8e-3,
+        lr: float = 4.5e-3,
+        emb_lr: float = 1.0e-2,
         topk: int = 32,
         mas_lambda: float = 0.0,
         mas_gamma: float = 0.85,
         max_scan_probes: int = 3360,
-        conf_hi: float = 0.45,
-        conf_lo: float = 0.15,
-        ood_batch_size: int = 8,
+        conf_hi: float = 0.30,
+        conf_lo: float = 0.12,
+        ood_batch_size: int = 4,
         ood_weight: float = 0.08,
-        pseudo_weight: float = 1.1,
-        label_smoothing: float = 0.01,
+        pseudo_weight: float = 1.3,
+        label_smoothing: float = 0.0,
     ):
         model = SparseETFLM(ModelConfig(arch=arch), topk=topk, head_seed=12345 + seed)
         super().__init__(model, device, seed)
@@ -320,18 +351,23 @@ class HybridSparseSelfCalLearner(BaseLearner):
 
         n_pseudo = len(pseudo_bank[0]) if pseudo_bank is not None else 0
         if n_pseudo == 0:
-            t_bs, p_bs = 32, 0
+            t_bs, p_bs = 28, 0
         else:
             ratio = n_pseudo / max(1, n_pseudo + n_train)
-            p_bs = int(np.clip(round(64 * ratio), 16, 42))
-            t_bs = int(np.clip(64 - p_bs, 22, 36))
+            p_bs = int(np.clip(round(44 * ratio), 12, 30))
+            t_bs = int(np.clip(44 - p_bs, 14, 28))
             p_bs = min(p_bs, n_pseudo)
 
         o_bs = min(self.ood_batch_size, len(unknown_pool)) if unknown_pool is not None else 0
         step_cost = 3 * (t_bs + p_bs + o_bs)
         train_budget = max(0, meter.remaining() - mas_cost)
         total_steps = max(1, train_budget // step_cost)
-        sampler = _batch_sampler(train_batch, t_bs, rng, self.device)
+
+        toks_train_all = torch.from_numpy(train_batch.tokens).to(self.device)
+        mask_train_all = torch.from_numpy(train_batch.mask).to(self.device)
+        train_cycler = _EpochCycler(n_train, rng)
+        pseudo_cycler = _EpochCycler(n_pseudo, rng) if p_bs > 0 else None
+        ood_cycler = _EpochCycler(len(unknown_pool), rng) if (o_bs > 0 and unknown_pool is not None) else None
 
         self.model.train()
         for step in range(total_steps):
@@ -340,25 +376,25 @@ class HybridSparseSelfCalLearner(BaseLearner):
             opt.param_groups[0]["lr"] = _cosine_lr(step, total_steps, self.emb_lr)
             opt.param_groups[1]["lr"] = _cosine_lr(step, total_steps, self.lr)
 
-            toks, mask = next(sampler)
+            t_idx = torch.from_numpy(train_cycler.next_indices(t_bs)).to(self.device)
+            toks, mask = toks_train_all[t_idx], mask_train_all[t_idx]
             opt.zero_grad(set_to_none=True)
             loss = masked_ce_loss(self.model(toks), toks, mask)
             meter.record_train_step(t_bs)
 
-            if p_bs > 0 and pseudo_bank is not None:
-                p_toks_all, p_tgt_all, p_conf_all = pseudo_bank
-                p_idx = torch.from_numpy(rng.integers(0, len(p_toks_all), size=p_bs)).to(self.device)
+            if p_bs > 0 and pseudo_bank is not None and pseudo_cycler is not None:
+                p_toks_all, p_tgt_all, _ = pseudo_bank
+                p_idx = torch.from_numpy(pseudo_cycler.next_indices(p_bs)).to(self.device)
                 s_logits = self.model(p_toks_all[p_idx])[:, 3, :]
-                ce = F.cross_entropy(
-                    s_logits, p_tgt_all[p_idx], reduction="none", label_smoothing=self.label_smoothing
+                # Unbiased equal weighting across all confident pseudo-memories
+                p_loss = F.cross_entropy(
+                    s_logits, p_tgt_all[p_idx], label_smoothing=self.label_smoothing
                 )
-                w = p_conf_all[p_idx]
-                p_loss = (ce * w).sum() / w.sum().clamp_min(1e-6)
                 loss = loss + self.pseudo_weight * p_loss
                 meter.record_train_step(p_bs)
 
-            if o_bs > 0 and unknown_pool is not None:
-                o_idx = torch.from_numpy(rng.integers(0, len(unknown_pool), size=o_bs)).to(self.device)
+            if o_bs > 0 and unknown_pool is not None and ood_cycler is not None:
+                o_idx = torch.from_numpy(ood_cycler.next_indices(o_bs)).to(self.device)
                 o_logits = self.model(unknown_pool[o_idx])[:, 3, :]
                 ood_loss = -F.log_softmax(o_logits, dim=-1).mean()
                 loss = loss + self.ood_weight * ood_loss
