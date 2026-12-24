@@ -1,11 +1,12 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 09 (Track C2 - Ablating MAS out of Track C1 + Soft-KL Distillation):
-Hypothesis: In Exp 08, SparseETFLM (frozen ETF head + Sparse Top-k MLP) drove
-the h2|1 and sibling gains, while backbone MAS (lambda=3.0) caused the stale=0.173
-revision drop and burned compute on the MAS pass. Removing MAS (mas_lambda=0.0)
-and keeping SparseETFLM + Self-Calibrated Wake-Scan should preserve h2|1 while
-restoring U > 0.60 and eliminating stale answers.
+Exp 10 (Track C3 - Multi-Scale ALiBi Recency Decay in Transformer Attention):
+Hypothesis: In Exp 09, Mamba-2 SSD transferred QUERY -> CHAIN hop-2 at 93%
+(h2|1=0.442 vs R=0.476) while Transformer dropped to 57% (h2|1=0.289 vs R=0.509)
+because unattenuated global attention at pos 7 leaks into the earlier (e1, l1)
+prefix. Adding multi-scale ALiBi distance decay [0.0, 0.25, 0.75, 1.5] keeps
+one global head (for copying r2 across distance 5) while giving the other heads
+SSM-like local recency bias at zero parameter cost.
 """
 
 from __future__ import annotations
@@ -53,12 +54,41 @@ class SparseTopKMLP(nn.Module):
         return self.w_out(sparse)
 
 
+class ALiBiCausalSelfAttention(nn.Module):
+    """CausalSelfAttention with multi-scale ALiBi recency decay (0 extra params)."""
+
+    def __init__(self, d_model: int, n_heads: int, max_seq_len: int = 10):
+        super().__init__()
+        self.attn = CausalSelfAttention(d_model, n_heads, max_seq_len=max_seq_len)
+        # Head 0 global (slope 0.0 for long-range copy); heads 1..3 increasing local decay
+        slopes = torch.tensor([0.0, 0.25, 0.75, 1.5][:n_heads], dtype=torch.float32)
+        pos = torch.arange(max_seq_len, dtype=torch.float32)
+        dist = (pos.unsqueeze(1) - pos.unsqueeze(0)).clamp(min=0.0)  # (T, T)
+        causal = torch.tril(torch.ones(max_seq_len, max_seq_len, dtype=torch.bool))
+        bias = -slopes.view(n_heads, 1, 1) * dist.unsqueeze(0)
+        bias = bias.masked_fill(~causal.unsqueeze(0), float("-inf"))
+        self.register_buffer("alibi_bias", bias, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from cl_bench.models import _apply_rope
+        bsz, seqlen, d_model = x.shape
+        a = self.attn
+        q = a.q_proj(x).view(bsz, seqlen, a.n_heads, a.head_dim).transpose(1, 2)
+        k = a.k_proj(x).view(bsz, seqlen, a.n_heads, a.head_dim).transpose(1, 2)
+        v = a.v_proj(x).view(bsz, seqlen, a.n_heads, a.head_dim).transpose(1, 2)
+        q = _apply_rope(a.q_norm(q), a.rope_cos, a.rope_sin)
+        k = _apply_rope(a.k_norm(k), a.rope_cos, a.rope_sin)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=self.alibi_bias[:, :seqlen, :seqlen])
+        out = out.transpose(1, 2).contiguous().view(bsz, seqlen, d_model)
+        return a.o_proj(out)
+
+
 class SparseBlock(nn.Module):
     def __init__(self, arch: str, d_model: int, n_heads: int, d_sparse: int, topk: int):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
         if arch == "transformer":
-            self.mixer = CausalSelfAttention(d_model, n_heads)
+            self.mixer = ALiBiCausalSelfAttention(d_model, n_heads)
         elif arch == "ssm":
             self.mixer = SelectiveSSMMixer(d_model)
         elif arch == "gru":
