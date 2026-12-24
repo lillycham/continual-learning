@@ -1,16 +1,9 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 15 (Track C7 - Unbiased Stratified Wake-Scan Consolidation):
-Targets the U-shaped middle-episode retention dip diagnosed in Exp 14
-(Ep 4-5 dipped to 0.54 on Transformer / 0.63 on SSM while Ep 0 stayed 0.95+):
-  1. Remove confidence-weighted rich-get-richer loss bias: weight all kept
-     pseudo-memories equally (w=1.0) once above conf_hi=0.30 (unknowns sit at
-     0.01-0.04 under Outlier Exposure), stopping lower-confidence middle-episode
-     facts from being starved of gradient.
-  2. Deterministic shuffled epoch cycling (sampling without replacement) over
-     both train_batch and pseudo_bank so every fact receives exact coverage.
-  3. Smaller total batch (t_bs + p_bs = 44, o_bs = 4 -> 144 units/step vs 216)
-     yielding +50% more optimizer updates within the exact 46,080 compute budget.
+Exp 16a (Track C8 - Random Distractor Prefix Augmentation on Exp 15):
+Tests whether data-level prefix-distractor invariance (prepending 1..4 random
+vocab tokens before 40% of consolidated pseudo-queries) closes Transformer's
+hop-2 transfer gap (h2|1=0.560 vs Mamba-2 SSD's 0.845) without architectural changes.
 """
 
 from __future__ import annotations
@@ -193,6 +186,7 @@ class HybridSparseSelfCalLearner(BaseLearner):
         ood_weight: float = 0.08,
         pseudo_weight: float = 1.3,
         label_smoothing: float = 0.0,
+        distractor_shift_prob: float = 0.40,
     ):
         model = SparseETFLM(ModelConfig(arch=arch), topk=topk, head_seed=12345 + seed)
         super().__init__(model, device, seed)
@@ -208,6 +202,7 @@ class HybridSparseSelfCalLearner(BaseLearner):
         self.ood_weight = ood_weight
         self.pseudo_weight = pseudo_weight
         self.label_smoothing = label_smoothing
+        self.distractor_shift_prob = distractor_shift_prob
         self.teacher: Optional[nn.Module] = None
         self.omega: Optional[Dict[str, torch.Tensor]] = None
 
@@ -385,7 +380,16 @@ class HybridSparseSelfCalLearner(BaseLearner):
             if p_bs > 0 and pseudo_bank is not None and pseudo_cycler is not None:
                 p_toks_all, p_tgt_all, _ = pseudo_bank
                 p_idx = torch.from_numpy(pseudo_cycler.next_indices(p_bs)).to(self.device)
-                s_logits = self.model(p_toks_all[p_idx])[:, 3, :]
+                p_in = p_toks_all[p_idx]  # [QUERY, e, r, ARROW]
+                if self.distractor_shift_prob > 0.0 and rng.random() < self.distractor_shift_prob:
+                    # Prepend 1..4 random vocab tokens so consolidated memories ignore arbitrary prefixes
+                    shift = int(rng.integers(1, 5))
+                    prefix = torch.from_numpy(
+                        rng.integers(0, VOCAB_SIZE, size=(p_bs, shift), dtype=np.int64)
+                    ).to(self.device)
+                    s_logits = self.model(torch.cat([prefix, p_in], dim=1))[:, -1, :]
+                else:
+                    s_logits = self.model(p_in)[:, 3, :]
                 # Unbiased equal weighting across all confident pseudo-memories
                 p_loss = F.cross_entropy(
                     s_logits, p_tgt_all[p_idx], label_smoothing=self.label_smoothing
