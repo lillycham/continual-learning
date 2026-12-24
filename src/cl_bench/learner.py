@@ -1,72 +1,152 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 07 (Track B3 - Self-Calibrated Epistemic Pseudorehearsal):
-Zero raw-data replay; persistent state between episodes is strictly the frozen
-teacher M_{k-1} (1.0x params).
-
-Key discovery from calibration diagnostic:
-  Standard CE models assign >0.95 confidence to ~33% of completely unseen
-  entities (and >0.50 to 79% of unseen relations on seen entities), poisoning
-  data-free self-distillation with hallucinated pseudo-facts.
-
-Mechanism ("Know What You Don't Know"):
-  1. Inductive Outlier Exposure (uniform-entropy calibration): train the model
-     to output near-uniform entropy on unknown (e, r) probes (probes absent from
-     current episode k AND low-confidence under M_{k-1}). This drops teacher
-     false positives from 74% -> ~0% while retaining ~99% recall on true memories.
-  2. Episode-start teacher wake-scan (strictly billed to ComputeMeter): query
-     frozen M_{k-1} on stochastic non-conflicting probes; split cleanly into
-     confident pseudo-memories (conf >= tau_hi) and verified unknowns (conf <= tau_lo).
-  3. Adaptive train/pseudo batch allocation scaling with harvested memory size
-     so early episodes prioritize plasticity and late episodes cover all memories.
+Exp 08 (Track C1 - Hybrid Weight-Space + Self-Calibrated Pseudorehearsal):
+Combines the best mechanistic ingredients of Track A (Exp 05) and Track B (Exp 07a):
+  1. SparseETFLM: Frozen unit-normalized ETF output head (zero softmax repulsion
+     on entities missed by partial stochastic scanning) + parameter-matched Sparse
+     Top-k MLP (k=32, localized representations, shared QUERY/CHAIN circuit).
+  2. Gentle normalized Backbone MAS (mas_lambda=3.0, unanchored tok_emb) to hold
+     the shared QUERY/CHAIN relational circuit aligned across episodes without
+     blocking selective revisions.
+  3. Inductive Outlier Exposure OOD Self-Calibration (ood_weight=0.08) +
+     conflict-masked wake-scan (2000 stochastic probes, strictly zero raw replay).
 """
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, Optional, Set, Tuple
+import math
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cl_bench.models import build_model, masked_ce_loss
+from cl_bench.models import (
+    CausalSelfAttention,
+    MinGRUMixer,
+    ModelConfig,
+    RMSNorm,
+    SelectiveSSMMixer,
+    masked_ce_loss,
+)
 from cl_bench.harness import BaseLearner, ComputeMeter
 from cl_bench.world import (
     ALL_QUERY_RELS,
     ARROW,
     CHAIN,
     ENT_OFFSET,
-    EOS,
-    PAD,
     QUERY,
-    SEQ_LEN,
     SampleBatch,
     VOCAB_SIZE,
 )
 from cl_bench.baselines import _batch_sampler, _cosine_lr
 
 
-class SelfCalibratedContinualLearner(BaseLearner):
+class SparseTopKMLP(nn.Module):
+    def __init__(self, d_model: int, d_hidden: int, k: int = 32):
+        super().__init__()
+        self.k = min(k, d_hidden)
+        self.w_in = nn.Linear(d_model, d_hidden, bias=False)
+        self.w_out = nn.Linear(d_hidden, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.relu(self.w_in(x))
+        vals, idx = torch.topk(h, self.k, dim=-1)
+        sparse = torch.zeros_like(h).scatter_(-1, idx, vals)
+        return self.w_out(sparse)
+
+
+class SparseBlock(nn.Module):
+    def __init__(self, arch: str, d_model: int, n_heads: int, d_sparse: int, topk: int):
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        if arch == "transformer":
+            self.mixer = CausalSelfAttention(d_model, n_heads)
+        elif arch == "ssm":
+            self.mixer = SelectiveSSMMixer(d_model)
+        elif arch == "gru":
+            self.mixer = MinGRUMixer(d_model, d_hidden=128)
+        else:
+            raise ValueError(f"Unknown arch: {arch}")
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = SparseTopKMLP(d_model, d_sparse, k=topk)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.mixer(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class SparseETFLM(nn.Module):
+    def __init__(self, cfg: ModelConfig, topk: int = 32, head_seed: int = 12345):
+        super().__init__()
+        self.cfg = cfg
+        self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        d_sparse = 288 if cfg.arch in ("transformer", "gru") else 222
+        self.blocks = nn.ModuleList(
+            [SparseBlock(cfg.arch, cfg.d_model, cfg.n_heads, d_sparse, topk) for _ in range(cfg.n_layers)]
+        )
+        self.final_norm = RMSNorm(cfg.d_model)
+
+        gen = torch.Generator().manual_seed(head_seed)
+        proto = F.normalize(torch.randn(cfg.vocab_size, cfg.d_model, generator=gen), dim=-1)
+        self.register_buffer("out_prototypes", proto, persistent=True)
+        self.logit_scale = nn.Parameter(torch.tensor(math.sqrt(cfg.d_model)))
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        std = 0.02
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=std)
+        resid_std = std / math.sqrt(2 * self.cfg.n_layers)
+        for name, mod in self.named_modules():
+            if isinstance(mod, nn.Linear):
+                if name.endswith(("o_proj", "w_out", "out_proj")):
+                    nn.init.normal_(mod.weight, mean=0.0, std=resid_std)
+                else:
+                    nn.init.normal_(mod.weight, mean=0.0, std=std)
+                if mod.bias is not None:
+                    nn.init.zeros_(mod.bias)
+
+    def forward_features(self, tokens: torch.Tensor) -> torch.Tensor:
+        x = self.tok_emb(tokens)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.final_norm(x)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        x_norm = F.normalize(self.forward_features(tokens), dim=-1)
+        return self.logit_scale * F.linear(x_norm, self.out_prototypes)
+
+
+class HybridSparseSelfCalLearner(BaseLearner):
+    """Track C1: SparseETFLM + gentle Backbone MAS + Self-Calibrated Wake-Scan."""
+
     def __init__(
         self,
         arch: str,
         device: torch.device,
         seed: int = 0,
         lr: float = 4e-3,
-        weight_decay: float = 0.01,
+        emb_lr: float = 8e-3,
+        topk: int = 32,
+        mas_lambda: float = 3.0,
+        mas_gamma: float = 0.85,
         max_scan_probes: int = 2000,
         conf_hi: float = 0.45,
         conf_lo: float = 0.15,
         ood_batch_size: int = 8,
-        ood_weight: float = 0.15,
-        pseudo_weight: float = 1.2,
+        ood_weight: float = 0.08,
+        pseudo_weight: float = 1.0,
         label_smoothing: float = 0.01,
     ):
-        super().__init__(build_model(arch), device, seed)
+        model = SparseETFLM(ModelConfig(arch=arch), topk=topk, head_seed=12345 + seed)
+        super().__init__(model, device, seed)
         self.arch = arch
         self.lr = lr
-        self.weight_decay = weight_decay
+        self.emb_lr = emb_lr
+        self.mas_lambda = mas_lambda
+        self.mas_gamma = mas_gamma
         self.max_scan_probes = max_scan_probes
         self.conf_hi = conf_hi
         self.conf_lo = conf_lo
@@ -75,6 +155,7 @@ class SelfCalibratedContinualLearner(BaseLearner):
         self.pseudo_weight = pseudo_weight
         self.label_smoothing = label_smoothing
         self.teacher: Optional[nn.Module] = None
+        self.omega: Optional[Dict[str, torch.Tensor]] = None
 
     def _extract_episode_context(
         self, train_batch: SampleBatch
@@ -103,14 +184,9 @@ class SelfCalibratedContinualLearner(BaseLearner):
         active_ents: np.ndarray,
         meter: ComputeMeter,
     ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
-        """Query frozen M_{k-1} on non-conflicting probes to separate known memories
-        (conf >= conf_hi) from verified unknowns (conf <= conf_lo).
-        """
         assert self.teacher is not None
         self.teacher.eval()
 
-        # Build pool of unique non-conflicting candidate probes:
-        # prioritize episode-context sibling probes first, then random sample without replacement
         sib_probes = []
         sib_set: Set[Tuple[int, int]] = set()
         for e in active_ents:
@@ -129,8 +205,7 @@ class SelfCalibratedContinualLearner(BaseLearner):
         rng.shuffle(rest_probes)
 
         budget_cap = min(self.max_scan_probes, int(meter.remaining() * 0.12))
-        chosen = sib_probes + rest_probes[: max(0, budget_cap - len(sib_probes))]
-        chosen = chosen[:budget_cap]
+        chosen = (sib_probes + rest_probes)[:budget_cap]
         if not chosen:
             return None, None
 
@@ -187,7 +262,6 @@ class SelfCalibratedContinualLearner(BaseLearner):
         if self.teacher is not None:
             pseudo_bank, unknown_pool = self._wake_scan(rng, conflict_keys, active_ents, meter)
         else:
-            # Episode 0: any non-episode (e, r) is unknown -> build ephemeral OOD calibration pool
             cand = [
                 [QUERY, e, r, ARROW]
                 for e in range(ENT_OFFSET, VOCAB_SIZE)
@@ -197,38 +271,51 @@ class SelfCalibratedContinualLearner(BaseLearner):
             rng.shuffle(cand)
             unknown_pool = torch.tensor(cand[:1024], dtype=torch.long, device=self.device)
 
+        # Reserve budget for end-of-episode MAS pass over train_batch
+        n_train = len(train_batch)
+        mas_cost = 3 * n_train
+
         emb_params = [p for n, p in self.model.named_parameters() if n == "tok_emb.weight"]
-        other_params = [p for n, p in self.model.named_parameters() if n != "tok_emb.weight"]
+        bb_params = [p for n, p in self.model.named_parameters() if n != "tok_emb.weight"]
         opt = torch.optim.AdamW(
             [
-                {"params": emb_params, "lr": self.lr, "weight_decay": 0.0},
-                {"params": other_params, "lr": self.lr, "weight_decay": self.weight_decay},
+                {"params": emb_params, "lr": self.emb_lr, "weight_decay": 0.0},
+                {"params": bb_params, "lr": self.lr, "weight_decay": 0.01 if episode_idx == 0 else 0.0},
             ]
         )
 
-        # Adaptive batch split between current episode and harvested pseudo-memories
+        # Normalize running backbone omega to mean 1 so mas_lambda stays bounded across episodes
+        norm_omega: Optional[Dict[str, torch.Tensor]] = None
+        teacher_params: Optional[Dict[str, torch.Tensor]] = None
+        if self.omega is not None and self.teacher is not None:
+            bb_means = [v.mean().item() for v in self.omega.values()]
+            bb_scale = max(float(np.mean(bb_means)), 1e-8)
+            norm_omega = {k: v / bb_scale for k, v in self.omega.items()}
+            teacher_params = {
+                n: p for n, p in self.teacher.named_parameters() if n in norm_omega
+            }
+
         n_pseudo = len(pseudo_bank[0]) if pseudo_bank is not None else 0
         if n_pseudo == 0:
             t_bs, p_bs = 32, 0
         else:
-            # Scale pseudo batch with ratio of old memories to new examples (total ~64)
-            ratio = n_pseudo / max(1, n_pseudo + len(train_batch))
-            p_bs = int(np.clip(round(64 * ratio), 16, 44))
-            t_bs = int(np.clip(64 - p_bs, 20, 36))
+            ratio = n_pseudo / max(1, n_pseudo + n_train)
+            p_bs = int(np.clip(round(64 * ratio), 16, 42))
+            t_bs = int(np.clip(64 - p_bs, 22, 36))
             p_bs = min(p_bs, n_pseudo)
 
         o_bs = min(self.ood_batch_size, len(unknown_pool)) if unknown_pool is not None else 0
         step_cost = 3 * (t_bs + p_bs + o_bs)
-        total_steps = max(1, meter.remaining() // step_cost)
+        train_budget = max(0, meter.remaining() - mas_cost)
+        total_steps = max(1, train_budget // step_cost)
         sampler = _batch_sampler(train_batch, t_bs, rng, self.device)
 
         self.model.train()
         for step in range(total_steps):
-            if not meter.can_afford(step_cost):
+            if not meter.can_afford(step_cost + mas_cost):
                 break
-            cur_lr = _cosine_lr(step, total_steps, self.lr)
-            for pg in opt.param_groups:
-                pg["lr"] = cur_lr
+            opt.param_groups[0]["lr"] = _cosine_lr(step, total_steps, self.emb_lr)
+            opt.param_groups[1]["lr"] = _cosine_lr(step, total_steps, self.lr)
 
             toks, mask = next(sampler)
             opt.zero_grad(set_to_none=True)
@@ -250,10 +337,16 @@ class SelfCalibratedContinualLearner(BaseLearner):
             if o_bs > 0 and unknown_pool is not None:
                 o_idx = torch.from_numpy(rng.integers(0, len(unknown_pool), size=o_bs)).to(self.device)
                 o_logits = self.model(unknown_pool[o_idx])[:, 3, :]
-                # Uniform target cross-entropy = -mean(log_softmax) pushes OOD outputs flat
                 ood_loss = -F.log_softmax(o_logits, dim=-1).mean()
                 loss = loss + self.ood_weight * ood_loss
                 meter.record_train_step(o_bs)
+
+            if norm_omega is not None and teacher_params is not None:
+                reg = torch.zeros((), device=self.device)
+                for n, p in self.model.named_parameters():
+                    if n in norm_omega:
+                        reg = reg + (norm_omega[n] * (p - teacher_params[n]).pow(2)).sum()
+                loss = loss + 0.5 * self.mas_lambda * reg
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -261,15 +354,57 @@ class SelfCalibratedContinualLearner(BaseLearner):
             if checkpoint_fn is not None:
                 checkpoint_fn()
 
+        # Estimate MAS importance on backbone weights only
+        new_omega = {
+            n: torch.zeros_like(p)
+            for n, p in self.model.named_parameters()
+            if n != "tok_emb.weight"
+        }
+        toks_all = torch.from_numpy(train_batch.tokens).to(self.device)
+        mask_all = torch.from_numpy(train_batch.mask).to(self.device)
+        n_chunks = 0
+        for start in range(0, n_train, 64):
+            end = min(n_train, start + 64)
+            c_n = end - start
+            if not meter.can_afford(3 * c_n):
+                break
+            self.model.zero_grad(set_to_none=True)
+            feats = self.model.forward_features(toks_all[start:end])[:, :-1, :]
+            w = mask_all[start:end, 1:]
+            obj = (feats.pow(2).sum(dim=-1) * w).sum() / w.sum().clamp_min(1.0)
+            obj.backward()
+            meter.record_train_step(c_n)
+            for n, p in self.model.named_parameters():
+                if n in new_omega and p.grad is not None:
+                    new_omega[n].add_(p.grad.detach().abs())
+            n_chunks += 1
+
+        if n_chunks > 0:
+            for n in new_omega:
+                new_omega[n].div_(n_chunks)
+        if self.omega is None:
+            self.omega = new_omega
+        else:
+            for n in self.omega:
+                self.omega[n] = self.mas_gamma * self.omega[n] + new_omega[n]
+
         self.teacher = copy.deepcopy(self.model).eval()
         for p in self.teacher.parameters():
             p.requires_grad_(False)
 
     def persistent_state(self) -> Any:
-        if self.teacher is None:
-            return None
-        return {f"t_{i}": p for i, p in enumerate(self.teacher.parameters())}
+        # teacher (1.0x) + backbone omega (0.88x) + out_prototypes (0.12x) = 2.0x <= 2.5x ceiling
+        t_dict = (
+            {f"t_{i}": p for i, p in enumerate(self.teacher.parameters())}
+            if self.teacher is not None
+            else None
+        )
+        return {
+            "teacher": t_dict,
+            "omega": self.omega,
+            "out_prototypes": self.model.out_prototypes,
+        }
 
 
 def build_learner(arch: str, device: torch.device, seed: int = 0) -> BaseLearner:
-    return SelfCalibratedContinualLearner(arch=arch, device=device, seed=seed)
+    return HybridSparseSelfCalLearner(arch=arch, device=device, seed=seed)
