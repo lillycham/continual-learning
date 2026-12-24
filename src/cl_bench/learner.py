@@ -1,9 +1,12 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 16a (Track C8 - Random Distractor Prefix Augmentation on Exp 15):
-Tests whether data-level prefix-distractor invariance (prepending 1..4 random
-vocab tokens before 40% of consolidated pseudo-queries) closes Transformer's
-hop-2 transfer gap (h2|1=0.560 vs Mamba-2 SSD's 0.845) without architectural changes.
+Exp 16b (Track C9 - Primer-style Local Causal Depthwise Conv3 Causal Test):
+Hypothesis: Mamba-2 SSD's native 3-tap causal depthwise conv binds the local
+3-token window without seeing token -3 (QUERY vs ARROW), explaining why it hit
+h2|1=0.845-0.879 while Transformer (0.560->0.787) and minGRU (0.576->0.667)
+lagged. Adding a lightweight residual 3-tap causal depthwise conv (~384 params/
+layer, <0.4% total params) to Transformer and minGRU directly tests whether
+local convolutional binding closes the continual compositional gap.
 """
 
 from __future__ import annotations
@@ -80,10 +83,32 @@ class ALiBiCausalSelfAttention(nn.Module):
         return a.o_proj(out)
 
 
+class LocalCausalConv3(nn.Module):
+    """Lightweight residual 3-tap causal depthwise conv (384 params at d=96)."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(3, d_model))
+        with torch.no_grad():
+            self.weight[0].fill_(1.0)  # initialize as identity skip
+        self.bias = nn.Parameter(torch.zeros(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w0, w1, w2 = self.weight[0], self.weight[1], self.weight[2]
+        out = x * w0 + self.bias
+        if x.shape[1] > 1:
+            out[:, 1:, :] = out[:, 1:, :] + x[:, :-1, :] * w1
+        if x.shape[1] > 2:
+            out[:, 2:, :] = out[:, 2:, :] + x[:, :-2, :] * w2
+        return out
+
+
 class SparseBlock(nn.Module):
     def __init__(self, arch: str, d_model: int, n_heads: int, d_sparse: int, topk: int):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
+        # SSM already has a native 3-tap depthwise conv inside SelectiveSSMMixer
+        self.local_conv = LocalCausalConv3(d_model) if arch in ("transformer", "gru") else None
         if arch == "transformer":
             self.mixer = ALiBiCausalSelfAttention(d_model, n_heads)
         elif arch == "ssm":
@@ -96,7 +121,10 @@ class SparseBlock(nn.Module):
         self.mlp = SparseTopKMLP(d_model, d_sparse, k=topk)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.mixer(self.norm1(x))
+        h = self.norm1(x)
+        if self.local_conv is not None:
+            h = self.local_conv(h)
+        x = x + self.mixer(h)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -186,7 +214,7 @@ class HybridSparseSelfCalLearner(BaseLearner):
         ood_weight: float = 0.08,
         pseudo_weight: float = 1.3,
         label_smoothing: float = 0.0,
-        distractor_shift_prob: float = 0.40,
+        distractor_shift_prob: float = 0.25,
     ):
         model = SparseETFLM(ModelConfig(arch=arch), topk=topk, head_seed=12345 + seed)
         super().__init__(model, device, seed)
