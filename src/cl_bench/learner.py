@@ -1,73 +1,157 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 02 (Track A - Weight-Space): Fixed Normalized Output Prototypes (ETF-style
-untied readout) + Representation-Circuit Separation (high-LR plastic entity
-embeddings, regularized shared relational backbone frozen after Episode 1).
+Exp 04 (Track B2 - Stochastic Conflict-Masked Confidence-Gated Pseudorehearsal):
+Zero raw-data replay; persistent state between episodes is strictly the frozen
+teacher M_{k-1} (1.0x params).
 
-Hypothesis: Untying the readout head into a frozen unit-normalized prototype
-matrix eliminates softmax repulsion gradients on inactive old entity embeddings,
-while regularizing the shared backbone in Episodes 0-1 and freezing it afterward
-forces entity facts to live in tok_emb[e] with zero drift on untouched entities.
+Hypothesis: Amortizing frozen-teacher screening once at the start of episode k
+(instead of re-querying M_{k-1} every step) + using batch_size=32 doubles
+optimizer steps per FLOP while restricting student backward compute strictly to
+high-confidence, non-conflicting pseudo-memories (both global stochastic probes
+and episode-context sibling probes).
 """
 
 from __future__ import annotations
 
-import math
-from typing import Any, Callable, Optional
+import copy
+from typing import Any, Callable, Optional, Set, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from cl_bench.models import BaseSequenceLM, ModelConfig, masked_ce_loss
+from cl_bench.models import build_model, masked_ce_loss
 from cl_bench.harness import BaseLearner, ComputeMeter
-from cl_bench.world import ENT_OFFSET, SampleBatch, VOCAB_SIZE
+from cl_bench.world import (
+    ALL_QUERY_RELS,
+    ARROW,
+    CHAIN,
+    ENT_OFFSET,
+    EOS,
+    PAD,
+    QUERY,
+    SEQ_LEN,
+    SampleBatch,
+    VOCAB_SIZE,
+)
 from cl_bench.baselines import _batch_sampler, _cosine_lr
 
 
-class FixedHeadSequenceLM(BaseSequenceLM):
-    """BaseSequenceLM with a frozen unit-normalized quasi-orthogonal output head."""
-
-    def __init__(self, cfg: ModelConfig, head_seed: int = 12345):
-        super().__init__(cfg)
-        # Generate deterministic normalized random prototypes (quasi-orthogonal in R^96)
-        gen = torch.Generator().manual_seed(head_seed)
-        proto = torch.randn(cfg.vocab_size, cfg.d_model, generator=gen)
-        proto = F.normalize(proto, dim=-1)
-        self.register_buffer("out_prototypes", proto, persistent=True)
-        # Learnable temperature/scale (1 param)
-        self.logit_scale = nn.Parameter(torch.tensor(math.sqrt(cfg.d_model)))
-
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
-        x = self.tok_emb(tokens)
-        for blk in self.blocks:
-            x = blk(x)
-        x = self.final_norm(x)
-        x_norm = F.normalize(x, dim=-1)
-        return self.logit_scale * F.linear(x_norm, self.out_prototypes)
-
-
-class RepCircuitSeparationLearner(BaseLearner):
+class AmortizedPseudorehearsalLearner(BaseLearner):
     def __init__(
         self,
         arch: str,
         device: torch.device,
         seed: int = 0,
-        emb_lr_early: float = 2e-2,
-        emb_lr_late: float = 3e-2,
-        backbone_lr_ep0: float = 3e-3,
-        backbone_lr_ep1: float = 1e-3,
-        backbone_wd_early: float = 0.05,
-        batch_size: int = 64,
+        lr: float = 4e-3,
+        weight_decay: float = 0.01,
+        train_batch_size: int = 32,
+        pseudo_batch_size: int = 32,
+        n_global_probes: int = 2000,
+        conf_threshold: float = 0.65,
+        pseudo_loss_weight: float = 1.0,
+        label_smoothing: float = 0.02,
     ):
-        model = FixedHeadSequenceLM(ModelConfig(arch=arch), head_seed=12345 + seed)
-        super().__init__(model, device, seed)
-        self.emb_lr_early = emb_lr_early
-        self.emb_lr_late = emb_lr_late
-        self.backbone_lr_ep0 = backbone_lr_ep0
-        self.backbone_lr_ep1 = backbone_lr_ep1
-        self.backbone_wd_early = backbone_wd_early
-        self.batch_size = batch_size
+        super().__init__(build_model(arch), device, seed)
+        self.arch = arch
+        self.lr = lr
+        self.weight_decay = weight_decay
+        self.train_batch_size = train_batch_size
+        self.pseudo_batch_size = pseudo_batch_size
+        self.n_global_probes = n_global_probes
+        self.conf_threshold = conf_threshold
+        self.pseudo_loss_weight = pseudo_loss_weight
+        self.label_smoothing = label_smoothing
+        self.teacher: Optional[nn.Module] = None
+
+    def _extract_episode_context(
+        self, train_batch: SampleBatch
+    ) -> Tuple[Set[Tuple[int, int]], np.ndarray]:
+        conflict_keys: Set[Tuple[int, int]] = set()
+        active_ents: Set[int] = set()
+        for row in train_batch.tokens:
+            kind = int(row[0])
+            if kind == QUERY:
+                e, r = int(row[1]), int(row[2])
+                conflict_keys.add((e, r))
+                active_ents.add(e)
+            elif kind == CHAIN:
+                e1, l1, r2, e2 = int(row[2]), int(row[3]), int(row[1]), int(row[5])
+                conflict_keys.add((e1, l1))
+                conflict_keys.add((e2, r2))
+                active_ents.add(e1)
+                active_ents.add(e2)
+        return conflict_keys, np.array(sorted(active_ents), dtype=np.int64)
+
+    @torch.no_grad()
+    def _build_ephemeral_pseudo_bank(
+        self,
+        rng: np.random.Generator,
+        conflict_keys: Set[Tuple[int, int]],
+        active_ents: np.ndarray,
+        meter: ComputeMeter,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Query frozen teacher M_{k-1} once (billed to ComputeMeter) to harvest
+        confident, non-conflicting pseudo-facts. Discarded at end of episode.
+        """
+        assert self.teacher is not None
+        self.teacher.eval()
+        seen_probes: Set[Tuple[int, int]] = set()
+        probe_rows = []
+
+        # 1. Targeted sibling probes around entities active in current episode
+        for e in active_ents:
+            ei = int(e)
+            for r in ALL_QUERY_RELS:
+                if (ei, r) not in conflict_keys and (ei, r) not in seen_probes:
+                    seen_probes.add((ei, r))
+                    probe_rows.append([QUERY, ei, r, ARROW, PAD, EOS, PAD, PAD, PAD])
+
+        # 2. Stochastic global probes across the full vocabulary entity range
+        cand_e = rng.integers(ENT_OFFSET, VOCAB_SIZE, size=self.n_global_probes)
+        cand_r = rng.choice(ALL_QUERY_RELS, size=self.n_global_probes)
+        for e, r in zip(cand_e, cand_r):
+            ei, ri = int(e), int(r)
+            if (ei, ri) not in conflict_keys and (ei, ri) not in seen_probes:
+                seen_probes.add((ei, ri))
+                probe_rows.append([QUERY, ei, ri, ARROW, PAD, EOS, PAD, PAD, PAD])
+
+        if not probe_rows:
+            return None
+
+        # Cap scan so it never exceeds 12% of episode compute budget
+        max_scan = min(len(probe_rows), int(meter.remaining() * 0.12))
+        if max_scan < 16:
+            return None
+        probe_np = np.array(probe_rows[:max_scan], dtype=np.int64)
+
+        kept_toks = []
+        kept_targets = []
+        kept_confs = []
+        chunk = 256
+        for start in range(0, len(probe_np), chunk):
+            end = min(len(probe_np), start + chunk)
+            n_c = end - start
+            if not meter.can_afford(n_c):
+                break
+            c_toks = torch.from_numpy(probe_np[start:end, :4]).to(self.device)
+            logits = self.teacher(c_toks)[:, 3, :]
+            meter.record_forward(n_c)
+            probs = F.softmax(logits, dim=-1)
+            conf, pred = probs.max(dim=-1)
+            keep = conf >= self.conf_threshold
+            if keep.any():
+                kept_toks.append(c_toks[keep])
+                kept_targets.append(pred[keep])
+                kept_confs.append(conf[keep])
+
+        if not kept_toks:
+            return None
+        return (
+            torch.cat(kept_toks, dim=0),
+            torch.cat(kept_targets, dim=0),
+            torch.cat(kept_confs, dim=0),
+        )
 
     def train_episode(
         self,
@@ -77,69 +161,69 @@ class RepCircuitSeparationLearner(BaseLearner):
         checkpoint_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         rng = np.random.default_rng(self.seed * 1000 + episode_idx)
-        step_cost = 3 * self.batch_size
-        total_steps = meter.remaining() // step_cost
-        sampler = _batch_sampler(train_batch, self.batch_size, rng, self.device)
+        conflict_keys, active_ents = self._extract_episode_context(train_batch)
 
-        freeze_backbone = episode_idx >= 2
-        emb_lr = self.emb_lr_early if episode_idx <= 1 else self.emb_lr_late
-        bb_lr = self.backbone_lr_ep0 if episode_idx == 0 else self.backbone_lr_ep1
-
-        emb_params = []
-        bb_params = []
-        for name, p in self.model.named_parameters():
-            if name == "tok_emb.weight":
-                p.requires_grad_(True)
-                emb_params.append(p)
-            else:
-                p.requires_grad_(not freeze_backbone)
-                if not freeze_backbone:
-                    bb_params.append(p)
-
-        param_groups = [{"params": emb_params, "lr": emb_lr, "weight_decay": 0.0}]
-        if bb_params:
-            param_groups.append(
-                {"params": bb_params, "lr": bb_lr, "weight_decay": self.backbone_wd_early}
+        pseudo_bank = None
+        if self.teacher is not None:
+            pseudo_bank = self._build_ephemeral_pseudo_bank(
+                rng, conflict_keys, active_ents, meter
             )
-        opt = torch.optim.AdamW(param_groups)
 
-        # After ep 1, also freeze non-entity token rows (specials + relations) via grad mask
-        ent_grad_mask = None
-        if freeze_backbone:
-            ent_grad_mask = torch.zeros(VOCAB_SIZE, 1, device=self.device)
-            ent_grad_mask[ENT_OFFSET:, :] = 1.0
+        emb_params = [p for n, p in self.model.named_parameters() if n == "tok_emb.weight"]
+        other_params = [p for n, p in self.model.named_parameters() if n != "tok_emb.weight"]
+        opt = torch.optim.AdamW(
+            [
+                {"params": emb_params, "lr": self.lr, "weight_decay": 0.0},
+                {"params": other_params, "lr": self.lr, "weight_decay": self.weight_decay},
+            ]
+        )
+        sampler = _batch_sampler(train_batch, self.train_batch_size, rng, self.device)
+
+        use_pseudo = pseudo_bank is not None and len(pseudo_bank[0]) > 0
+        p_bsz = min(self.pseudo_batch_size, len(pseudo_bank[0])) if use_pseudo else 0
+        step_cost = 3 * (self.train_batch_size + p_bsz)
+        total_steps = max(1, meter.remaining() // step_cost)
 
         self.model.train()
         for step in range(total_steps):
             if not meter.can_afford(step_cost):
                 break
-            opt.param_groups[0]["lr"] = _cosine_lr(step, total_steps, emb_lr)
-            if len(opt.param_groups) > 1:
-                opt.param_groups[1]["lr"] = _cosine_lr(step, total_steps, bb_lr)
+            cur_lr = _cosine_lr(step, total_steps, self.lr)
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
 
             toks, mask = next(sampler)
             opt.zero_grad(set_to_none=True)
             loss = masked_ce_loss(self.model(toks), toks, mask)
+            meter.record_train_step(self.train_batch_size)
+
+            if use_pseudo:
+                p_toks_all, p_tgt_all, p_conf_all = pseudo_bank
+                p_idx = torch.from_numpy(rng.integers(0, len(p_toks_all), size=p_bsz)).to(self.device)
+                s_logits = self.model(p_toks_all[p_idx])[:, 3, :]
+                ce = F.cross_entropy(
+                    s_logits, p_tgt_all[p_idx], reduction="none", label_smoothing=self.label_smoothing
+                )
+                w = p_conf_all[p_idx]
+                p_loss = (ce * w).sum() / w.sum().clamp_min(1e-6)
+                loss = loss + self.pseudo_loss_weight * p_loss
+                meter.record_train_step(p_bsz)
+
             loss.backward()
-            meter.record_train_step(self.batch_size)
-
-            if ent_grad_mask is not None and self.model.tok_emb.weight.grad is not None:
-                self.model.tok_emb.weight.grad.mul_(ent_grad_mask)
-
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in self.model.parameters() if p.requires_grad], 1.0
-            )
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             opt.step()
             if checkpoint_fn is not None:
                 checkpoint_fn()
 
-        # Re-enable requires_grad for clean inspection
-        for p in self.model.parameters():
-            p.requires_grad_(True)
+        self.teacher = copy.deepcopy(self.model).eval()
+        for p in self.teacher.parameters():
+            p.requires_grad_(False)
 
     def persistent_state(self) -> Any:
-        return {"out_prototypes": self.model.out_prototypes}
+        if self.teacher is None:
+            return None
+        return {f"t_{i}": p for i, p in enumerate(self.teacher.parameters())}
 
 
 def build_learner(arch: str, device: torch.device, seed: int = 0) -> BaseLearner:
-    return RepCircuitSeparationLearner(arch=arch, device=device, seed=seed)
+    return AmortizedPseudorehearsalLearner(arch=arch, device=device, seed=seed)
