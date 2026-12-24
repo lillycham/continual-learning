@@ -180,7 +180,7 @@ def main() -> None:
     ap.add_argument("--takeaway", type=str, default="")
     ap.add_argument("--log", action="store_true", help="Append summary row to results/ledger.tsv")
     ap.add_argument("--save-json", type=str, default="", help="Optional path to dump full trajectories")
-    ap.add_argument("--ci", action="store_true", help="Print 95% bootstrap CIs")
+    ap.add_argument("--ci", action="store_true", help="Print 95%% bootstrap CIs")
     args = ap.parse_args()
 
     device = torch.device(args.device)
