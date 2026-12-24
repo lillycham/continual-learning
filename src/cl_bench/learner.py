@@ -1,15 +1,11 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 08 (Track C1 - Hybrid Weight-Space + Self-Calibrated Pseudorehearsal):
-Combines the best mechanistic ingredients of Track A (Exp 05) and Track B (Exp 07a):
-  1. SparseETFLM: Frozen unit-normalized ETF output head (zero softmax repulsion
-     on entities missed by partial stochastic scanning) + parameter-matched Sparse
-     Top-k MLP (k=32, localized representations, shared QUERY/CHAIN circuit).
-  2. Gentle normalized Backbone MAS (mas_lambda=3.0, unanchored tok_emb) to hold
-     the shared QUERY/CHAIN relational circuit aligned across episodes without
-     blocking selective revisions.
-  3. Inductive Outlier Exposure OOD Self-Calibration (ood_weight=0.08) +
-     conflict-masked wake-scan (2000 stochastic probes, strictly zero raw replay).
+Exp 09 (Track C2 - Ablating MAS out of Track C1 + Soft-KL Distillation):
+Hypothesis: In Exp 08, SparseETFLM (frozen ETF head + Sparse Top-k MLP) drove
+the h2|1 and sibling gains, while backbone MAS (lambda=3.0) caused the stale=0.173
+revision drop and burned compute on the MAS pass. Removing MAS (mas_lambda=0.0)
+and keeping SparseETFLM + Self-Calibrated Wake-Scan should preserve h2|1 while
+restoring U > 0.60 and eliminating stale answers.
 """
 
 from __future__ import annotations
@@ -130,14 +126,14 @@ class HybridSparseSelfCalLearner(BaseLearner):
         lr: float = 4e-3,
         emb_lr: float = 8e-3,
         topk: int = 32,
-        mas_lambda: float = 3.0,
+        mas_lambda: float = 0.0,
         mas_gamma: float = 0.85,
         max_scan_probes: int = 2000,
         conf_hi: float = 0.45,
         conf_lo: float = 0.15,
         ood_batch_size: int = 8,
         ood_weight: float = 0.08,
-        pseudo_weight: float = 1.0,
+        pseudo_weight: float = 1.1,
         label_smoothing: float = 0.01,
     ):
         model = SparseETFLM(ModelConfig(arch=arch), topk=topk, head_seed=12345 + seed)
@@ -271,9 +267,9 @@ class HybridSparseSelfCalLearner(BaseLearner):
             rng.shuffle(cand)
             unknown_pool = torch.tensor(cand[:1024], dtype=torch.long, device=self.device)
 
-        # Reserve budget for end-of-episode MAS pass over train_batch
+        # Reserve budget for end-of-episode MAS pass only if mas_lambda > 0
         n_train = len(train_batch)
-        mas_cost = 3 * n_train
+        mas_cost = (3 * n_train) if self.mas_lambda > 0.0 else 0
 
         emb_params = [p for n, p in self.model.named_parameters() if n == "tok_emb.weight"]
         bb_params = [p for n, p in self.model.named_parameters() if n != "tok_emb.weight"]
@@ -354,39 +350,40 @@ class HybridSparseSelfCalLearner(BaseLearner):
             if checkpoint_fn is not None:
                 checkpoint_fn()
 
-        # Estimate MAS importance on backbone weights only
-        new_omega = {
-            n: torch.zeros_like(p)
-            for n, p in self.model.named_parameters()
-            if n != "tok_emb.weight"
-        }
-        toks_all = torch.from_numpy(train_batch.tokens).to(self.device)
-        mask_all = torch.from_numpy(train_batch.mask).to(self.device)
-        n_chunks = 0
-        for start in range(0, n_train, 64):
-            end = min(n_train, start + 64)
-            c_n = end - start
-            if not meter.can_afford(3 * c_n):
-                break
-            self.model.zero_grad(set_to_none=True)
-            feats = self.model.forward_features(toks_all[start:end])[:, :-1, :]
-            w = mask_all[start:end, 1:]
-            obj = (feats.pow(2).sum(dim=-1) * w).sum() / w.sum().clamp_min(1.0)
-            obj.backward()
-            meter.record_train_step(c_n)
-            for n, p in self.model.named_parameters():
-                if n in new_omega and p.grad is not None:
-                    new_omega[n].add_(p.grad.detach().abs())
-            n_chunks += 1
+        # Estimate MAS importance on backbone weights only when enabled
+        if self.mas_lambda > 0.0:
+            new_omega = {
+                n: torch.zeros_like(p)
+                for n, p in self.model.named_parameters()
+                if n != "tok_emb.weight"
+            }
+            toks_all = torch.from_numpy(train_batch.tokens).to(self.device)
+            mask_all = torch.from_numpy(train_batch.mask).to(self.device)
+            n_chunks = 0
+            for start in range(0, n_train, 64):
+                end = min(n_train, start + 64)
+                c_n = end - start
+                if not meter.can_afford(3 * c_n):
+                    break
+                self.model.zero_grad(set_to_none=True)
+                feats = self.model.forward_features(toks_all[start:end])[:, :-1, :]
+                w = mask_all[start:end, 1:]
+                obj = (feats.pow(2).sum(dim=-1) * w).sum() / w.sum().clamp_min(1.0)
+                obj.backward()
+                meter.record_train_step(c_n)
+                for n, p in self.model.named_parameters():
+                    if n in new_omega and p.grad is not None:
+                        new_omega[n].add_(p.grad.detach().abs())
+                n_chunks += 1
 
-        if n_chunks > 0:
-            for n in new_omega:
-                new_omega[n].div_(n_chunks)
-        if self.omega is None:
-            self.omega = new_omega
-        else:
-            for n in self.omega:
-                self.omega[n] = self.mas_gamma * self.omega[n] + new_omega[n]
+            if n_chunks > 0:
+                for n in new_omega:
+                    new_omega[n].div_(n_chunks)
+            if self.omega is None:
+                self.omega = new_omega
+            else:
+                for n in self.omega:
+                    self.omega[n] = self.mas_gamma * self.omega[n] + new_omega[n]
 
         self.teacher = copy.deepcopy(self.model).eval()
         for p in self.teacher.parameters():
