@@ -1,12 +1,9 @@
 """Mutable continual-learning research target for the autoresearch loop.
 
-Exp 10 (Track C3 - Multi-Scale ALiBi Recency Decay in Transformer Attention):
-Hypothesis: In Exp 09, Mamba-2 SSD transferred QUERY -> CHAIN hop-2 at 93%
-(h2|1=0.442 vs R=0.476) while Transformer dropped to 57% (h2|1=0.289 vs R=0.509)
-because unattenuated global attention at pos 7 leaks into the earlier (e1, l1)
-prefix. Adding multi-scale ALiBi distance decay [0.0, 0.25, 0.75, 1.5] keeps
-one global head (for copying r2 across distance 5) while giving the other heads
-SSM-like local recency bias at zero parameter cost.
+Exp 14 (Track C6 - Full Epistemic Wake-Scan Coverage with SparseETFLM + ALiBi + Outlier Exposure):
+Isolates the exact effect of full epistemic wake-scan coverage (max_scan_probes=3360,
+7.3% of episode compute budget) vs Exp 10's partial 2000-probe (59.5%) scan, keeping
+zero raw-data replay, zero weight tether, and identical 472k auxiliary float state.
 """
 
 from __future__ import annotations
@@ -158,7 +155,7 @@ class HybridSparseSelfCalLearner(BaseLearner):
         topk: int = 32,
         mas_lambda: float = 0.0,
         mas_gamma: float = 0.85,
-        max_scan_probes: int = 2000,
+        max_scan_probes: int = 3360,
         conf_hi: float = 0.45,
         conf_lo: float = 0.15,
         ood_batch_size: int = 8,
