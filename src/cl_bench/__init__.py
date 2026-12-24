@@ -1,0 +1,1 @@
+"""Continual learning autoresearch benchmark."""
